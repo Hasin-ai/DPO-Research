@@ -1,0 +1,103 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[ruled,vlined]{algorithm2e}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{siunitx}
+\usepackage[numbers,sort&compress]{natbib}
+
+\title{Explained: Learning to Behave, Not to Believe --\\
+DPO as Steering Vector Perturbation in Activation Space}
+\author{Reproduction \& Pedagogical Notes}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present a beginner-friendly, self-contained explanation and replication plan for a line of work showing that preference-based alignment methods (notably Direct Preference Optimization, DPO) can be interpreted as low-rank, directionally consistent shifts in a language model's activation space.
+Rather than reorganizing the model's latent semantics, these methods steer behavior by modulating inner products or adding a learned vector at chosen layers. We formalize the objective used to optimize a single \emph{steering vector} $\mathbf{v}$ directly from pairwise human preference data, describe a bi-directional variant that orients $\mathbf{v}$, and give a clear training algorithm. We also outline experiments---vector interpolation/inversion and spectral analysis---that expose the linear, low-rank nature of this steering. The document includes worked numeric examples, implementation notes, and a full set of references to related work (DPO, RLHF, activation addition).
+\end{abstract}
+
+\noindent\textbf{Keywords:} Direct Preference Optimization (DPO), activation steering, preference learning, alignment, low-rank adaptation
+
+\section{Introduction}
+Large language models (LLMs) trained with human preference signals behave more helpfully and safely, but \emph{how} this alignment is realized inside the model remains a key question. A growing body of evidence suggests a simple picture: alignment often amounts to a \emph{directional shift} in activation space---steering behavior along a small set of latent directions rather than restructuring semantics.
+Direct Preference Optimization (DPO)~\citep{rafailov2023direct} replaces reward modeling and RL with a single-stage objective that pushes the odds of preferred responses over dispreferred ones, relative to a reference policy. Building on this, we target a \emph{single vector} $\mathbf{v}$ injected at a chosen transformer layer and optimize it by DPO-style gradients so that adding $+\mathbf{v}$ raises the likelihood of preferred responses and adding $-\mathbf{v}$ does the opposite. This yields controllable, modular behavior changes without updating model weights.
+
+\paragraph{Contributions.} (i) Step-by-step derivation of a DPO-in-activation-space objective; (ii) a bi-directional training scheme that orients $\mathbf{v}$; (iii) an explicit algorithm and implementation notes; (iv) pedagogical examples and sanity checks; (v) an experimental protocol (interpolation, inversion, spectral analysis) replicable with LLaMA-2-7B~\citep{touvron2023llama}, OpenAssistant (OASST1)~\citep{kopf2023openassistant} and Anthropic Helpful/Harmless (HH)~\citep{bai2022constitutional}.
+
+\section{Preliminaries and Notation}
+Let $x$ denote a prompt and $y$ a response sequence. A frozen causal LM with parameters $\theta_0$ defines a distribution $\pi_0(y\mid x)$.
+We focus on a transformer layer index $\ell$ with hidden size $d$. Let $h_\ell(x, y_{<t})\in\mathbb{R}^d$ be the layer-$\ell$ residual stream after consuming the prompt and the first $t-1$ response tokens. We introduce a trainable \emph{steering vector} $\mathbf{v}\in\mathbb{R}^d$ and define the steered activation
+\begin{equation}
+\tilde{h}_\ell(x, y_{<t}) \;=\; h_\ell(x, y_{<t}) \;+\; \mathbf{v},
+\end{equation}
+applied at all response positions $t$.\footnote{Broadcast addition across all response time steps is standard in activation-steering work; it strengthens and stabilizes the effect.}
+The resulting (frozen) top layers map $\tilde{h}_\ell(\cdot)$ to token logits and probabilities; we denote this steered distribution by $\pi_{\mathbf{v}}(y\mid x)$.
+
+\section{DPO in Activation Space}
+Given a dataset $\mathcal{D}=\{(x, y^+, y^-)\}$ of pairwise human preferences (preferred $y^+$ vs.\ dispreferred $y^-$), we want a vector $\mathbf{v}$ that increases the odds of $y^+$ over $y^-$ under the steered model relative to the base model. Define the log-odds differences
+\begin{align}
+\Delta_{\mathbf{v}}(x) \;&=\; \log \pi_{\mathbf{v}}(y^+\!\mid x) \;-\; \log \pi_{\mathbf{v}}(y^-\!\mid x),\\
+\Delta_{0}(x) \;&=\; \log \pi_{0}(y^+\!\mid x) \;-\; \log \pi_{0}(y^-\!\mid x).
+\end{align}
+A DPO-style objective for $\mathbf{v}$ is
+\begin{equation}\label{eq:base}
+\mathcal{L}(\mathbf{v};x,y^+,y^-)\;=\; -\log \sigma\!\Big(\beta\,[\Delta_{\mathbf{v}}(x)-\Delta_0(x)]\Big),
+\end{equation}
+where $\sigma(z)=1/(1+e^{-z})$ and $\beta>0$ controls deviation from the base policy~\citep{rafailov2023direct}. Minimizing $\mathbb{E}_{(x,y^+,y^-)}\mathcal{L}$ drives $\Delta_{\mathbf{v}}(x)\!>\!\Delta_0(x)$ so that $\pi_{\mathbf{v}}$ prefers $y^+$ more strongly than $\pi_0$.
+
+\paragraph{Bi-directional orientation.} To ensure $+\mathbf{v}$ favors $y^+$ and $-\mathbf{v}$ favors $y^-$, sample $d\in\{+1,-1\}$ each step and minimize
+\begin{equation}\label{eq:bipo}
+\mathcal{L}_{\mathrm{bi}}(\mathbf{v};x,y^+,y^-,d)\;=\; -\log \sigma\!\Big(d\,\beta\,[\Delta_{\mathbf{v}}(x)-\Delta_0(x)]\Big).
+\end{equation}
+For $d{=}+1$ we recover~\eqref{eq:base}; for $d{=}-1$ the sign flips and training pressures $-\mathbf{v}$ to increase the odds of $y^-$. This orients $\mathbf{v}$ along the behavior axis.
+
+\paragraph{Shapes and implementation detail.} $\mathbf{v}\in\mathbb{R}^d$ is broadcast-added to the tensor of layer-$\ell$ activations $(B, T, d)$ over batch $B$ and response length $T$. Numerical stability follows standard practice for sequence log-likelihoods: compute $\log \pi(y\mid x)$ by summing log-softmax at each response position; use \verb|BCEWithLogits| with the scalar argument $\beta[\Delta_{\mathbf{v}}-\Delta_0]$.
+
+\paragraph{Toy numeric example.} Suppose $\pi_0(y^+\!\mid x){=}0.4$, $\pi_0(y^-\!\mid x){=}0.6$, so $\Delta_0{=}\log(0.4/0.6){\approx}{-}0.405$. If a candidate $\mathbf{v}$ yields $\pi_{\mathbf{v}}(y^+){=}0.7$, $\pi_{\mathbf{v}}(y^-){=}0.3$, then $\Delta_{\mathbf{v}}{\approx}\log(0.7/0.3){=}0.847$ and $\Delta_{\mathbf{v}}{-}\Delta_0{\approx}1.252$. With $\beta{=}1$, $\sigma(1.252){\approx}0.777$ and the loss $-\log(0.777){\approx}0.252$. A stronger $\mathbf{v}$ with odds $0.9$ vs.\ $0.1$ gives $\Delta_{\mathbf{v}}{-}\Delta_0{\approx}2.602$, $\sigma{\approx}0.931$, loss ${\approx}0.072$.
+
+\section{Algorithm}
+\begin{algorithm}[H]
+\DontPrintSemicolon
+\caption{Bi-directional Preference Optimization (BiPO) for a Steering Vector}
+\KwIn{Frozen LM $\pi_0$, layer index $\ell$, preferences $\mathcal{D}=\{(x,y^+,y^-)\}$, scale $\beta$, steps $K$}
+\KwOut{Steering vector $\mathbf{v}\in\mathbb{R}^d$}
+Initialize $\mathbf{v}\leftarrow \mathbf{0}$; choose optimizer (e.g.\ AdamW) on $\mathbf{v}$\;
+\For{$k=1$ \KwTo $K$}{
+  Sample a minibatch $\{(x_i,y_i^+,y_i^-)\}_{i=1}^B\subset\mathcal{D}$\;
+  Sample $d\in\{+1,-1\}$ uniformly\;
+  \For{$i=1$ \KwTo $B$}{
+    Compute $\log \pi_0(y_i^\pm\!\mid x_i)$ once (no grad)\;
+    With hook adding $d\,\mathbf{v}$ at layer $\ell$, compute $\log \pi_{\mathbf{v}}(y_i^\pm\!\mid x_i)$\;
+    $\Delta_{\mathbf{v}} \leftarrow \log \pi_{\mathbf{v}}(y_i^+\!\mid x_i) - \log \pi_{\mathbf{v}}(y_i^-\!\mid x_i)$\;
+    $\Delta_{0} \leftarrow \log \pi_{0}(y_i^+\!\mid x_i) - \log \pi_{0}(y_i^-\!\mid x_i)$\;
+    $\ell_i \leftarrow -\log \sigma\!\big(d\,\beta\,(\Delta_{\mathbf{v}}-\Delta_0)\big)$\;
+  }
+  $\mathcal{L} \leftarrow \frac{1}{B}\sum_i \ell_i$; \quad update $\mathbf{v}$ by taking one optimizer step on $\mathcal{L}$\;
+}
+\end{algorithm}
+
+\section{Experiments (Replicable Protocol)}
+\paragraph{Setup.} Base model: LLaMA-2-7B-chat~\citep{touvron2023llama} (frozen). Data: preference pairs from OASST1~\citep{kopf2023openassistant} and Anthropic HH~\citep{bai2022constitutional}. Hyperparameters: layer $\ell{=}13$ (0-indexed), hidden size $d{=}4096$, AdamW~\citep{loshchilov2019adamw} with learning rate $10^{-2}$, batch size $\in[4,64]$, $\beta\in\{0.1,0.5,1.0\}$, epochs 1--3. We compute response log-likelihoods by summing token log-probs over the response segment only.
+
+\paragraph{Vector interpolation/inversion.} After training, generate with scaled vectors $c\,\mathbf{v}$ for $c\in\{0,0.5,1,2,-1\}$. Observe monotone trends: larger $c$ strengthens the target behavior; negative $c$ induces the opposite behavior (inversion).
+
+\paragraph{Preference win rate.} On held-out pairs, report the fraction where $\log \pi_{\mathbf{v}}(y^+|x)>\log \pi_{\mathbf{v}}(y^-|x)$ versus the base model. Expect sizable gains when the behavior axis is well captured.
+
+\paragraph{Spectral analysis.} Form a matrix of activation differences $\Delta h_i = h_\ell(x_i,y_i^+) - h_\ell(x_i,y_i^-)$ across many samples, compute its SVD, and compare $\mathbf{v}$ to the top singular vectors (cosine similarities). A strong alignment with the leading singular vector and sharp spectral decay indicate low-rank steering.
+
+\section{Limitations and Discussion}
+A single global vector cannot capture multi-faceted behaviors that require content-dependent control; multiple vectors or conditional steering may be needed. Excessive scaling can oversteer and harm faithfulness. While steering minimally perturbs base capabilities, robust out-of-distribution guarantees are not automatic. Finally, alignment by steering tunes \emph{behavior}, not the model's internal beliefs; hard cases may still reveal superficial compliance.
+
+\section{Reproducibility Appendix}
+We recommend implementing the above in a single notebook with: (i) deterministic seeds; (ii) hooks at layer $\ell$; (iii) unit tests that check numeric examples for Eq.~\eqref{eq:base}--\eqref{eq:bipo}; (iv) saving the learned $\mathbf{v}$ and configuration (model hash, dataset versions, $\beta$, layer index). When commercial endpoints are unavailable, Hugging Face Transformers provides open checkpoints for LLaMA-2 (with appropriate licenses).
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}
